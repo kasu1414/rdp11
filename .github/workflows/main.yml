@@ -1,0 +1,139 @@
+name: Secure Ephemeral RDP (Safer, show creds via artifact)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+    - name: Configure Core RDP Settings (enable, keep NLA)
+      shell: pwsh
+      run: |
+        # Enable Remote Desktop and enforce NLA / security layer
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+          -Name "fDenyTSConnections" -Value 0 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+          -Name "UserAuthentication" -Value 1 -Force
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+          -Name "SecurityLayer" -Value 1 -Force
+        Restart-Service -Name TermService -Force
+
+    - name: Create ephemeral RDP user (no Admin) and save creds
+      shell: pwsh
+      env:
+        GITHUB_STEP_SUMMARY: ${{ github.step_summary }}
+      run: |
+        Add-Type -AssemblyName System.Security
+        $charSet = @{
+          Upper   = [char[]](65..90)
+          Lower   = [char[]](97..122)
+          Number  = [char[]](48..57)
+          Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+        }
+        $rawPassword = @()
+        $rawPassword += $charSet.Upper | Get-Random -Count 4
+        $rawPassword += $charSet.Lower | Get-Random -Count 4
+        $rawPassword += $charSet.Number | Get-Random -Count 4
+        $rawPassword += $charSet.Special | Get-Random -Count 4
+        $password = -join ($rawPassword | Sort-Object { Get-Random })
+        $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+        # create user (if not exists) and add to Remote Desktop Users only
+        if (-not (Get-LocalUser -Name "rdp-temp" -ErrorAction SilentlyContinue)) {
+          New-LocalUser -Name "rdp-temp" -Password $securePass -AccountNeverExpires -Description "Ephemeral RDP user"
+        }
+        Add-LocalGroupMember -Group "Remote Desktop Users" -Member "rdp-temp"
+
+        # mask the password in logs
+        Write-Output "::add-mask::$password"
+
+        # write to step summary (visible in Actions UI Summary)
+        $summary = @()
+        $summary += "### RDP ACCESS (ephemeral)"
+        $summary += "Username: rdp-temp"
+        $summary += "Password: $password"
+        $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+        # also write an artifact file for reliable download later
+        "Username: rdp-temp" | Out-File creds.txt -Encoding utf8
+        "Password: $password" | Out-File creds.txt -Encoding utf8 -Append
+
+        if (-not (Get-LocalUser -Name "rdp-temp" -ErrorAction SilentlyContinue)) {
+          Write-Error "User creation failed"
+          exit 1
+        }
+
+    - name: Install Tailscale
+      shell: pwsh
+      run: |
+        $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+        $installerPath = "$env:TEMP\tailscale.msi"
+        Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+        Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+        Remove-Item $installerPath -Force
+
+    - name: Establish Tailscale Connection
+      shell: pwsh
+      run: |
+        & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-${{ github.run_id }}
+        # Wait for Tailscale to assign an IP
+        $tsIP = $null
+        $retries = 0
+        while (-not $tsIP -and $retries -lt 12) {
+          $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4) -join ","
+          Start-Sleep -Seconds 5
+          $retries++
+        }
+        if (-not $tsIP) { Write-Error "Tailscale IP not assigned. Exiting."; exit 1 }
+        echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+    - name: Add firewall rule restricted to Tailscale subnet
+      shell: pwsh
+      run: |
+        $tailscaleSubnet = '100.64.0.0/10'
+        if (Get-NetFirewallRule -DisplayName 'RDP-Tailscale-Safe' -ErrorAction SilentlyContinue) {
+          Remove-NetFirewallRule -DisplayName 'RDP-Tailscale-Safe'
+        }
+        New-NetFirewallRule -DisplayName 'RDP-Tailscale-Safe' -Direction Inbound -Action Allow `
+          -Protocol TCP -LocalPort 3389 -RemoteAddress $tailscaleSubnet -Profile Any
+
+    - name: Verify RDP Accessibility over Tailscale
+      shell: pwsh
+      run: |
+        $ip = $env:TAILSCALE_IP
+        if (-not $ip) { Write-Error "No Tailscale IP"; exit 1 }
+        Write-Host "Testing RDP TCP to $ip:3389"
+        $test = Test-NetConnection -ComputerName $ip -Port 3389 -WarningAction SilentlyContinue
+        if (-not $test.TcpTestSucceeded) { Write-Error "RDP TCP test failed to $ip:3389"; exit 1 }
+        Write-Host "RDP reachable over Tailscale."
+
+    - name: Upload credentials artifact (downloadable)
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: rdp-credentials
+        path: creds.txt
+
+    - name: Keep alive (short window)
+      shell: pwsh
+      run: |
+        Write-Host "Runner will stay active for 15 minutes. Connect now via Tailscale IP: $env:TAILSCALE_IP"
+        $end = (Get-Date).AddMinutes(15)
+        while ((Get-Date) -lt $end) { Start-Sleep -Seconds 10 }
+
+    - name: Cleanup (remove user, firewall, tailscale down)
+      if: always()
+      shell: pwsh
+      run: |
+        if (Get-LocalUser -Name "rdp-temp" -ErrorAction SilentlyContinue) {
+          Remove-LocalUser -Name "rdp-temp"
+        }
+        if (Get-NetFirewallRule -DisplayName 'RDP-Tailscale-Safe' -ErrorAction SilentlyContinue) {
+          Remove-NetFirewallRule -DisplayName 'RDP-Tailscale-Safe'
+        }
+        if (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe") {
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" down
+        }
